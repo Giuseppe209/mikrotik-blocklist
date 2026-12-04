@@ -18,9 +18,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Copia Blocklist XL
+      - name: Copia Blocklist XL (e conversione format 2 -> format 1)
+        # La fonte dal 03/12/2026 pubblica il format 2; secupd sui router legge solo il format 1.
+        # Se il download o la conversione falliscono resta il blocklist_xl.json di prima
+        # e la Action finisce in rosso (vedi ultimo step), ma wifx/geoip si aggiornano lo stesso.
         run: |
-          curl -sS https://multiduplikator-group.gitlab.io/mikrotik_blocklist/blocklist_xl.json -o blocklist_xl.json
+          if curl -fsS --retry 3 --retry-delay 20 -o "$RUNNER_TEMP/fonte_xl.json" \
+               https://multiduplikator-group.gitlab.io/mikrotik_blocklist/blocklist_xl.json \
+             && python3 formato_blocklist.py converti "$RUNNER_TEMP/fonte_xl.json" blocklist_xl.json; then
+            echo "Blocklist XL pronta"
+          else
+            echo "::error::Blocklist XL non aggiornata: tengo quella di prima"
+            echo "BLOCKLIST_KO=1" >> "$GITHUB_ENV"
+          fi
 
       - name: Converte WIFX e GeoIP in JSON-DIFF
         run: |
@@ -42,10 +52,11 @@ jobs:
                               if o1 not in tree: tree[o1] = {}
                               if o2 not in tree[o1]: tree[o1][o2] = {}
                               tree[o1][o2][rest] = 1
-                              count += 1
                   except Exception as e:
                       print(f"ATTENZIONE: Errore nel recupero di {u}: {e}")
 
+              # entries = voci vere (i doppioni tra le fonti contano una volta sola, come sul router)
+              count = sum(len(r) for l2 in tree.values() for r in l2.values())
               if count > 0:
                   out_data = {"#": {"format": 1, "entries": count, "generated": int(time.time())}}
                   for k, v in tree.items():
@@ -73,6 +84,15 @@ jobs:
           python3 filtra_eccezioni.py --blocchi blocklist_xl.json
           python3 filtra_eccezioni.py wifx.json geoip.json
 
+      - name: Verifica finale come il router (secupd)
+        # Simula la lettura di secupd: blocchi da 32768 byte, fusione a 2 livelli, totale = entries.
+        # Un file che non passa torna alla versione di prima e la Action finisce in rosso.
+        run: |
+          python3 formato_blocklist.py verifica --blocchi blocklist_xl.json || { git checkout -- blocklist_xl.json; echo "BLOCKLIST_KO=1" >> "$GITHUB_ENV"; }
+          for f in wifx.json geoip.json; do
+            python3 formato_blocklist.py verifica "$f" || { git checkout -- "$f"; echo "BLOCKLIST_KO=1" >> "$GITHUB_ENV"; }
+          done
+
       - name: Salva nel Repository
         run: |
           git config --local user.email "action@github.com"
@@ -80,3 +100,9 @@ jobs:
           git add *.json
           git commit -m "Auto-update JSON" || echo "Nessuna modifica"
           git push --force
+
+      - name: Esito
+        if: env.BLOCKLIST_KO == '1'
+        run: |
+          echo "::error::Almeno una lista non è stata aggiornata (vedi i passi sopra): sul repo resta la versione di prima."
+          exit 1
